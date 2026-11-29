@@ -1805,7 +1805,7 @@ const Market = (() => {
     loadFiatDaily(); loadFiatLive(); loadFng(); syncTime();
     setInterval(poll, 2500);
     setInterval(watchdog, 4000);
-    setInterval(loadFiatLive, 60000);
+    setInterval(loadFiatLive, 20000);
     setInterval(loadFiatDaily, 3600000);
     setInterval(loadFng, 1800000);
     setInterval(syncTime, 120000);
@@ -2618,29 +2618,30 @@ const Engine = (() => {
 })();
 
 /* ===== Боти-суперники та «Топ дня» =====
-   Боти нічого не зберігають: їхній результат щоразу рахується з 5-хвилинних свічок Binance
+   Результат бота щоразу рахується з 5-хвилинних свічок Binance
    від початку твого дня й тією самою сумою. Тому після перезавантаження він не змінюється. */
 const BOT_TF = 300000;   // 5 хвилин
 const BOT_MA = 48;       // середня ціна за 4 години
 const BOT_FEE = 0.001;   // комісія за кожну угоду бота, як у гравця
+const BOTS_SERVER = 'https://sotka-bots.romashca18362.workers.dev/api/bots';  // адреса воркера, напр. 'https://sotka-bots.<твій-субдомен>.workers.dev/api/bots'. Порожньо = боти рахуються на телефоні
 const BOTS = [
   { id: 'holder', em: '🧊', name: 'Холдер Остап', style: 'Тримає біткоїн і нікуди не поспішає', type: 'hold', legs: [['BTCUSDT', 1]] },
   { id: 'basket', em: '🧺', name: 'Кошик Катрі', style: 'BTC, ETH, BNB і SOL порівну', type: 'hold', legs: [['BTCUSDT', 0.25], ['ETHUSDT', 0.25], ['BNBUSDT', 0.25], ['SOLUSDT', 0.25]] },
   { id: 'meme', em: '🐶', name: 'Мемний Макс', style: 'DOGE і PEPE з плечем 3×', type: 'lev', side: 1, lev: 3, legs: [['DOGEUSDT', 0.5], ['PEPEUSDT', 0.5]] },
   { id: 'bear', em: '🐻', name: 'Ведмідь Влад', style: 'Ставить на падіння біткоїна з плечем 2×', type: 'lev', side: -1, lev: 2, legs: [['BTCUSDT', 1]] },
-  { id: 'trend', em: '📈', name: 'Трендовий Тарас', style: 'Тримає BTC, поки той дорожчий за свою середню за 4 години', type: 'trend', legs: [['BTCUSDT', 1]] },
-  { id: 'dip', em: '🎯', name: 'Ловчиня дна Оля', style: 'Купує ETH на просіданні, продає на відскоку', type: 'dip', legs: [['ETHUSDT', 1]] },
+  { id: 'trend', em: '📈', name: 'Трендовий Тарас', style: 'Іде за трендом BTC і щодня підбирає собі параметри', type: 'trend', p: { ma: 48, up: 0.0015, dn: 0.0015, stop: 0.02 }, legs: [['BTCUSDT', 1]] },
+  { id: 'dip', em: '🎯', name: 'Ловчиня дна Оля', style: 'Купує ETH на просіданні, продає на відскоку, щодня вчиться', type: 'dip', p: { ma: 48, up: 0.005, dn: 0, stop: 0.03 }, legs: [['ETHUSDT', 1]] },
   { id: 'gold', em: '👑', name: 'Золота Соломія', style: 'Тільки золото (PAXG)', type: 'hold', legs: [['PAXGUSDT', 1]] },
 ];
 
 /* Чи хоче бот бути в монеті після свічки з ціною закриття c та середньою m */
-function botWants(type, c, m, holding) {
-  if (type === 'trend') return holding ? c >= m * 0.9985 : c > m * 1.0015;
-  return holding ? c < m : c < m * 0.995;
+function botWants(type, c, m, holding, p) {
+  if (type === 'trend') return holding ? c >= m * (1 - p.dn) : c > m * (1 + p.up);
+  return holding ? c < m * (1 + p.dn) : c < m * (1 - p.up);
 }
 
 /* Результат одного бота. candles: {символ: свічки}, live: поточна ціна символу */
-function botRun(bot, candles, live, start, capital, now) {
+function botRun(bot, candles, live, start, capital, now, pOverride) {
   const legs = [];
   for (const [symbol, w] of bot.legs) {
     const list = candles[symbol];
@@ -2663,30 +2664,113 @@ function botRun(bot, candles, live, start, capital, now) {
       } else value += capital * l.w * Math.max(0, 1 + bot.side * bot.lev * (l.price / l.p0 - 1));
     }
   } else {
-    const [l] = legs, list = l.list;
+    const [l] = legs, list = l.list, P = pOverride || botParams(bot);
     const avg = k => {
       let sum = 0, n = 0;
-      for (let j = Math.max(0, k - BOT_MA + 1); j <= k; j++, n++) sum += list[j].c;
+      for (let j = Math.max(0, k - P.ma + 1); j <= k; j++, n++) sum += list[j].c;
       return sum / n;
     };
-    holding = l.i > 0 && botWants(bot.type, list[l.i - 1].c, avg(l.i - 1), false);
-    let cash = holding ? 0 : capital, qty = holding ? capital / l.p0 : 0;
+    holding = l.i > 0 && botWants(bot.type, list[l.i - 1].c, avg(l.i - 1), false, P);
+    let cash = holding ? 0 : capital, qty = holding ? capital / l.p0 : 0, entry = l.p0, cool = 0;
     if (!holding) events[0].kind = 'wait';
     for (let k = l.i; k < list.length && list[k].t + BOT_TF <= now; k++) {
-      const c = list[k].c, next = botWants(bot.type, c, avg(k), holding);
+      const c = list[k].c; let next = botWants(bot.type, c, avg(k), holding, P), why = '';
+      if (cool > 0) cool--;
+      if (holding && c <= entry * (1 - P.stop)) { next = false; cool = 12; why = 'stop'; } else if (!holding && cool > 0) next = false;
       if (next === holding) continue;
-      if (next) { qty = (cash * (1 - BOT_FEE)) / c; cash = 0; }
+      if (next) { qty = (cash * (1 - BOT_FEE)) / c; cash = 0; entry = c; }
       else { cash = qty * c * (1 - BOT_FEE); qty = 0; }
       holding = next;
-      events.push({ t: list[k].t + BOT_TF, kind: next ? 'buy' : 'sell', symbol: l.symbol, price: c });
+      events.push({ t: list[k].t + BOT_TF, kind: next ? 'buy' : 'sell', symbol: l.symbol, price: c, why });
     }
     value = cash + qty * l.price;
   }
   return { id: bot.id, bot, value, pnl: value - capital, pct: (value / capital - 1) * 100, holding, dead, events };
 }
 
+/* Беремо з відповіді сервера лише те, що має правильний вигляд */
+function cleanServer(j) {
+  if (!j || !Array.isArray(j.bots)) return null;
+  return {
+    since: j.since, updated: +j.updated || 0,
+    prices: j.prices && typeof j.prices === 'object' ? j.prices : {},
+    bots: j.bots.filter(b => b && typeof b.id === 'string'),
+    events: (Array.isArray(j.events) ? j.events : []).filter(e => e && typeof e.s === 'string' && Number.isFinite(e.t)),
+  };
+}
+/* Бот із сервера: стан оцінюємо за живими цінами, результат дня беремо як відношення до його ранкової вартості.
+   Якщо даних бракує, повертаємо null, і цей бот рахується на пристрої. */
+function serverRun(bot, srv, live, day) {
+  const s = srv.bots.find(x => x.id === bot.id);
+  if (!s || !(s.base > 0)) return null;
+  const px = sym => live(sym) || +srv.prices[sym] || 0;
+  let v = +s.cash || 0;
+  for (const [sym, q] of Object.entries(s.q || {})) {
+    if (!+q) continue;
+    if (!(px(sym) > 0)) return null;
+    v += q * px(sym);
+  }
+  for (const l of Array.isArray(s.L) ? s.L : []) {
+    if (!(l?.m > 0)) continue;
+    if (!(l.e > 0 && px(l.s) > 0)) return null;
+    v += l.m * Math.max(0, 1 + bot.side * bot.lev * (px(l.s) / l.e - 1));
+  }
+  const value = day.equity * (v / s.base);
+  if (!Number.isFinite(value)) return null;
+  const trades = srv.events.filter(e => e.b === bot.id && e.t >= day.t && ['buy', 'sell', 'liq'].includes(e.k)).sort((a, b) => a.t - b.t);
+  /* Чи був бот у монеті на старті: перший продаж означає «був», перша купівля означає «чекав» */
+  const heldAtStart = bot.type === 'hold' || bot.type === 'lev' || (trades.length ? trades[0].k === 'sell' : !!s.hold);
+  const events = bot.legs.map(([symbol]) => ({ t: day.t, kind: heldAtStart ? 'start' : 'wait', symbol, price: 0 }));
+  for (const e of trades) events.push({ t: e.t, kind: e.k, symbol: e.s, price: e.p, why: e.w || '' });
+  return { id: bot.id, bot, server: true, value, pnl: value - day.equity, pct: (value / day.equity - 1) * 100, holding: !!s.hold, dead: +s.dead || 0, events };
+}
+
+/* ===== Навчання ботів =====
+   Тарас і Оля раз на день пробують трохи змінені параметри на реальних свічках минулих трьох діб і переходять
+   на кращі. Вони вчаться лише на минулому, без підглядання в майбутнє. Закрита сторінка нічого не рахує, тому
+   при відкритті бот наздоганяє до трьох пропущених днів. Прогрес лежить окремо від збереження гри. */
+const BOT_MAX_MA = 144, DAY_MS = 864e5, LEARN_WIN = 3 * DAY_MS, BRAIN_KEY = 'sotka.brains.v1';
+const brains = (() => { try { const v = JSON.parse(localStorage.getItem(BRAIN_KEY)); return v && typeof v === 'object' ? v : {}; } catch (e) { return {}; } })();
+const saveBrains = () => { try { localStorage.setItem(BRAIN_KEY, JSON.stringify(brains)); } catch (e) { /* не критично */ } };
+const botParams = bot => bot.p && { ...bot.p, ...(brains[bot.id]?.p || {}) };
+const midnight = ts => { const d = new Date(ts); d.setHours(0, 0, 0, 0); return d.getTime(); };
+const hashStr = s => { let h = 2166136261; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619); return h >>> 0; };
+const rng = seed => () => { seed = (seed + 0x6D2B79F5) >>> 0; let t = Math.imul(seed ^ (seed >>> 15), seed | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+function mutate(p, rnd) {
+  const f = () => 0.6 + rnd() * 0.8;
+  return {
+    ma: Math.round(clamp(p.ma * (0.7 + rnd() * 0.6), 12, BOT_MAX_MA)),
+    up: clamp(p.up * f(), 0.0003, 0.02),
+    dn: clamp(p.dn * f() + (p.dn === 0 ? rnd() * 0.002 : 0), 0, 0.02),
+    stop: clamp(p.stop * f(), 0.005, 0.06),
+  };
+}
+/* Один крок навчання: 24 мутації, перемагає лише помітно краща за поточну (стійкість до шуму) */
+function evolveStep(bot, br, list, end) {
+  const sl = list.filter(c => c.t + BOT_TF <= end), sym = bot.legs[0][0];
+  if (sl.length < 200) return;
+  const last = sl[sl.length - 1].c;
+  const score = p => { const r = botRun(bot, { [sym]: sl }, () => last, end - LEARN_WIN, 100, end, p); return r ? r.pct : -Infinity; };
+  const rnd = rng(hashStr(bot.id + end)), cur = score(br.p);
+  let best = br.p, top = cur;
+  for (let n = 0; n < 24; n++) { const q = mutate(br.p, rnd), s = score(q); if (s > top) { top = s; best = q; } }
+  if (top > cur + 0.15) { br.p = best; br.gen++; }
+}
+async function fetchRange(symbol, from, to) {
+  const out = [];
+  for (let t = from; t < to && out.length < 3000;) {
+    const rows = await Market.klines(symbol, '5m', { startTime: t, endTime: to, limit: 1000 });
+    if (!rows.length) break;
+    out.push(...rows);
+    if (rows.length < 1000) break;
+    t = rows[rows.length - 1].t + BOT_TF;
+  }
+  return out;
+}
+const brainText = bot => { const p = brains[bot.id] && botParams(bot); return p ? ` · середня ${p.ma}×5хв, вхід ${Fmt.num(p.up * 100, 2)}%, стоп ${Fmt.num(p.stop * 100, 1)}%` : ''; };
+
 const Bots = (() => {
-  const B = { candles: {}, start: 0, key: '', at: 0, loading: null, failed: false };
+  const B = { candles: {}, start: 0, key: '', at: 0, loading: null, failed: false, learning: null, learnFail: 0, server: null, asking: null, tryDay: 0, tryAt: 0 };
   B.symbols = () => [...new Set(BOTS.flatMap(b => b.legs.map(l => l[0])))];
   const today = () => {
     const d = Store.state.day;
@@ -2694,14 +2778,27 @@ const Bots = (() => {
   };
 
   /* Свічки оновлюються, коли закрилась нова п’ятихвилинка або почався новий день */
+  /* Стан ботів із сервера: оцінюємо його за живими цінами; без сервера рахуємо на телефоні, як раніше */
+  B.srvOn = day => !!(BOTS_SERVER && day && B.server && B.server.since === day.t && Date.now() - (B.server.updated || 0) < 1200000);
+  B.fetchServer = day => {
+    B.tryDay = day.t; B.tryAt = Date.now();
+    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 6000);
+    return fetch(`${BOTS_SERVER}?since=${day.t}`, { cache: 'no-store', signal: ctl.signal })
+      .then(r => (r.ok === false ? null : r.json()))
+      .then(j => { const data = cleanServer(j); if (data) B.server = data; })
+      .catch(() => {})
+      .finally(() => clearTimeout(timer));
+  };
   B.refresh = () => {
     const day = today();
+    /* Сервер опитуємо окремо: поки він мовчить, боти рахуються на пристрої */
+    if (BOTS_SERVER && day && (B.tryDay !== day.t || Date.now() - B.tryAt > 180000)) B.asking = B.fetchServer(day);
     if (B.loading) return B.loading;
     if (!day || !Market.fresh()) return Promise.resolve();
     const key = `${day.t}|${Math.floor(Market.now() / BOT_TF)}`;
     if (B.failed ? Date.now() - B.at < 20000 : key === B.key) return Promise.resolve();
     const symbols = B.symbols();
-    B.loading = Promise.allSettled(symbols.map(s => Market.klines(s, '5m', { startTime: day.t - (BOT_MA + 12) * BOT_TF, limit: 500 })))
+    B.loading = Promise.allSettled(symbols.map(s => Market.klines(s, '5m', { startTime: day.t - (BOT_MAX_MA + 12) * BOT_TF, limit: 500 })))
       .then(results => {
         if (B.start !== day.t) { B.candles = {}; B.start = day.t; }
         results.forEach((r, i) => { if (r.status === 'fulfilled' && r.value.length) B.candles[symbols[i]] = r.value; });
@@ -2716,9 +2813,11 @@ const Bots = (() => {
   /* Рейтинг дня. null, поки немає даних. За рівного результату гравець вище. */
   B.board = () => {
     const day = today();
-    if (!day || B.start !== day.t || !Engine.equityReady()) return null;
+    if (!day || !Engine.equityReady()) return null;
     const live = s => Market.tickers.get(s)?.last;
-    const bots = BOTS.map(b => botRun(b, B.candles, live, day.t, day.equity, Market.now())).filter(Boolean);
+    const srv = B.srvOn(day);
+    const local = b => (B.start === day.t ? botRun(b, B.candles, live, day.t, day.equity, Market.now()) : null);
+    const bots = BOTS.map(b => (srv && serverRun(b, B.server, live, day)) || local(b)).filter(Boolean);
     if (!bots.length) return null;
     const pnl = Engine.todayPnl();
     const me = { id: 'me', me: true, pnl, pct: (pnl / day.equity) * 100, trades: Engine.tradesSince(day.t) };
@@ -2734,7 +2833,26 @@ const Bots = (() => {
     const b = B.board();
     if (b && b.missing <= 1 && b.me.rank === 1 && b.me.pnl >= 0.01 && b.me.trades > 0 && Market.now() - b.start >= 3600000) Engine.award('champion');
   };
-  B.tick = () => B.refresh().then(B.checkChampion);
+  /* Навчання: раз на добу для кожного бота, з наздоганянням пропущених днів (до 3) */
+  B.learn = () => {
+    const day = today();
+    if (B.learning || !day || !Market.fresh() || Date.now() - B.learnFail < 60000) return;
+    const base = midnight(day.t), todo = BOTS.filter(b => b.p && (brains[b.id]?.d || 0) !== base);
+    if (!todo.length) return;
+    B.learning = (async () => {
+      for (const bot of todo) {
+        if (!brains[bot.id]?.p) brains[bot.id] = { gen: 1, p: { ...bot.p }, d: 0 };
+        const br = brains[bot.id];
+        const missed = br.d ? clamp(Math.round((base - br.d) / DAY_MS), 1, 3) : 1;
+        const list = await fetchRange(bot.legs[0][0], base - (missed - 1) * DAY_MS - LEARN_WIN - (BOT_MAX_MA + 12) * BOT_TF, base);
+        for (let j = missed - 1; j >= 0; j--) evolveStep(bot, br, list, base - j * DAY_MS);
+        br.d = base;
+        saveBrains();
+      }
+      B.learnFail = 0;
+    })().catch(() => { B.learnFail = Date.now(); }).finally(() => { B.learning = null; });
+  };
+  B.tick = () => { const d = today(); if (!(d && B.srvOn(d))) B.learn(); return B.refresh().then(B.checkChampion); };
   return B;
 })();
 
@@ -6234,7 +6352,7 @@ function botTag(r) {
   const b = r.bot;
   if (b.type === 'lev') return r.dead ? `<span class="tag down">${r.dead === b.legs.length ? 'ліквідований' : 'частково ліквідований'}</span>` : '';
   if (b.type === 'hold') return '';
-  return `<span class="tag">${r.holding ? 'у ' + esc(botBase(b.legs[0][0])) : 'чекає в USDT'}</span>`;
+  return `<span class="tag">${r.holding ? 'у ' + esc(botBase(b.legs[0][0])) : 'чекає в USDT'}</span>` + (brains[b.id] && !r.server ? ` <span class="tag">пок. ${esc(brains[b.id].gen)}</span>` : '');
 }
 /* Дії ботів: старт дня одним рядком на бота, далі кожна угода */
 function botFeed(rows) {
@@ -6243,7 +6361,7 @@ function botFeed(rows) {
     if (r.me) continue;
     const b = r.bot, starts = r.events.filter(e => e.kind === 'start' || e.kind === 'wait');
     const coins = starts.map(e => botBase(e.symbol)).join(', ');
-    const at = starts.length === 1 ? ` по ${UI.price(starts[0].symbol, starts[0].price)}` : '';
+    const at = starts.length === 1 && starts[0].price ? ` по ${UI.price(starts[0].symbol, starts[0].price)}` : '';
     const text = starts[0].kind === 'wait' ? `Старт дня в USDT, чекає на свій момент`
       : b.type === 'lev' ? `Старт дня: ${b.side > 0 ? 'Long' : 'Short'} ${b.lev}× на ${coins}${at}`
         : `Старт дня з ${coins}${at}`;
@@ -6251,7 +6369,7 @@ function botFeed(rows) {
     for (const e of r.events) {
       if (e.kind === 'start' || e.kind === 'wait') continue;
       const what = { buy: '<b class="up">Купівля</b>', sell: '<b class="down">Продаж</b>', liq: '<b class="down">Ліквідація</b>' }[e.kind];
-      list.push({ t: e.t, r, kind: e.kind, text: `${what} ${esc(botBase(e.symbol))} по ${UI.price(e.symbol, e.price)}` });
+      list.push({ t: e.t, r, kind: e.kind, text: `${what} ${esc(botBase(e.symbol))} по ${UI.price(e.symbol, e.price)}${e.why === 'stop' ? ' · стоп-лос' : ''}` });
     }
   }
   return list.sort((a, b) => b.t - a.t).slice(0, 14);
@@ -6269,7 +6387,7 @@ App.register('top', {
       <section class="panel" data-feed-panel hidden><div class="panel-h"><h2>Що роблять боти</h2></div><ul class="feed" data-feed></ul></section>
       <section class="panel"><div class="panel-h"><h2>Правила</h2></div><div class="panel-b rules">
         <p>Рейтинг рахує прибуток за сьогодні: від твого першого входу в гру цього дня до опівночі. Усі стартують з однаковою сумою, тому порівняння чесне.</p>
-        <p>Боти — це прості програми, а не люди. Вони торгують за справжніми свічками Binance й платять комісію 0,1% за свої угоди. Щоденний бонус і ферма не рахуються.</p>
+        <p>Боти — це прості програми, а не люди. Вони торгують за справжніми свічками Binance й платять комісію 0,1% за свої угоди. Щоденний бонус і ферма не рахуються.</p><p>Тарас і Оля мають стоп-лос і щодня вчаться: пробують нові параметри на свічках минулих трьох діб і лишають кращі. Якщо гру кілька днів не відкривали, під час входу вони наздоганяють навчання (щонайбільше за три дні). Коли сервер ботів доступний, гра бере результати з нього.</p>
         <p>Нагорода «Чемпіон дня»: 1-ше місце з прибутком, хоча б одна твоя угода сьогодні й щонайменше година від старту. Опівночі все починається заново.</p>
       </div></section>`;
     this.update('all');
@@ -6310,7 +6428,7 @@ App.register('top', {
       el.classList.toggle('first', x.rank === 1);
       setHTML($('.b-rank', el), String(placeMark(x.rank)));
       setHTML($('[data-tag]', el), x.me ? '' : botTag(x));
-      setText($('.b-name small', el), x.me ? `Угод сьогодні: ${x.trades}` : x.bot.style);
+      setText($('.b-name small', el), x.me ? `Угод сьогодні: ${x.trades}` : x.bot.style + (x.server ? '' : brainText(x.bot)));
       const bar = $('.b-bar i', el), share = (Math.abs(x.pnl) / top) * 50;
       bar.className = x.pnl >= 0 ? 'pos' : 'neg';
       bar.style.width = share.toFixed(2) + '%';
